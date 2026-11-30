@@ -1,0 +1,17 @@
+PyQt5>=5.15
+PyQtWebEngine>=5.15
+numpy>=1.26
+pandas>=2.2
+matplotlib>=3.8
+folium>=0.17
+requests>=2.31
+python-dotenv>=1.0
+pytest>=8.0
+# --- V2 : HPO (versions installées et vérifiées dans le .venv) ---
+optuna==5.1.0
+keras==3.15.1
+keras-tuner==1.4.8
+# PyTorch CPU (backend Keras) : pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+google-antigravity==0.1.24
+ddgs==9.16.1
