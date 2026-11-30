@@ -284,3 +284,154 @@ class CompareDialog(QDialog):
         self.table.insertRow(k)
         for c, (key, _) in enumerate(self.COLS):
             self.table.setItem(k, c, _item(r[key]))
+
+
+# ------------------------------------------------------------------ Full agentic (agent pilote)
+_STEP_STYLE = {"outil": "color:#1d4ed8;font-weight:600", "résultat": "color:#374151",
+               "refus": "color:#b45309", "secours": "color:#b45309;font-weight:600",
+               "vérification": "color:#6d28d9", "correction": "color:#b45309", "fin": "color:#15803d;font-weight:600"}
+TRIAL_COLS = ["#", "Source", "Algo", "Distance moy. (km)", "Objectif", "σ", "Valide", "Temps/graine (s)",
+              "Paramètres"]
+
+
+def pilot_step_html(s: dict) -> str:
+    style = _STEP_STYLE.get(s["kind"], "color:#111827")
+    out = f"<span style='color:#6b7280'>[{s['t_s']:5.1f} s]</span> <span style='{style}'>{escape(s['text'])}</span>"
+    if s.get("raison"):
+        out += f"<br>&nbsp;&nbsp;&nbsp;<i style='color:#4b5563'>raison : {escape(s['raison'])}</i>"
+    if s.get("args"):
+        out += f"<br>&nbsp;&nbsp;&nbsp;<span style='color:#6b7280'>paramètres : {escape(str(s['args']))[:400]}</span>"
+    return out
+
+
+def pilot_summary_html(s) -> str:
+    color = "#b45309" if s.decided_by != "Agent pilote" else "#15803d"
+    out = [f"<b>Décidé par : <span style='color:{color}'>{escape(s.decided_by)}</span></b>"
+           + (f" — {escape(s.fallback_reason)}" if s.fallback_reason else ""),
+           f"<b>Algorithme choisi : {s.algorithm}</b> — {s.tool_calls} appel(s) d'outils, {s.elapsed_s:.0f} s",
+           f"<b>Réglages :</b> {escape(_cfg_txt(s.params))}",
+           f"<b>Pourquoi cet algorithme :</b> {escape(s.why_algorithm)}",
+           f"<b>Pourquoi ces réglages :</b> {escape(s.why_params)}",
+           f"<b>Justification :</b> {escape(s.justification)}"]
+    if s.unverified_numbers:
+        out.append("<b style='color:#b91c1c'>⚠ Chiffres non retrouvés dans les résultats des outils : "
+                   + escape(", ".join(s.unverified_numbers)) + "</b>")
+    elif s.decided_by == "Agent pilote":
+        out.append("<span style='color:#15803d'>✓ Chiffres de la justification vérifiés par Python "
+                   "(issus des résultats des outils).</span>")
+    if s.filled_from_trials:
+        out.append("Paramètres non fournis par l'agent, repris du meilleur essai : "
+                   + escape(", ".join(s.filled_from_trials)))
+    return "<br>".join(out)
+
+
+def fill_trials_table(table: QTableWidget, trials) -> None:
+    table.setRowCount(len(trials))
+    for r, t in enumerate(trials):
+        vals = [t.n, t.source, t.algorithm, f"{t.distance_km:.2f}", f"{t.objective:.2f}", f"{t.std:.2f}",
+                "oui" if t.feasible else "NON", f"{t.time_s:.2f}", _cfg_txt(t.params)]
+        for c, v in enumerate(vals):
+            table.setItem(r, c, _item(v))
+    table.resizeColumnsToContents()
+
+
+def _trials_table() -> QTableWidget:
+    t = QTableWidget(0, len(TRIAL_COLS))
+    t.setHorizontalHeaderLabels(TRIAL_COLS)
+    t.verticalHeader().setVisible(False)
+    t.horizontalHeader().setStretchLastSection(True)
+    t.setEditTriggers(QTableWidget.NoEditTriggers)
+    return t
+
+
+class PilotDialog(QDialog):
+    """Fenêtre de validation humaine (une seule) de la proposition de l'agent pilote."""
+
+    def __init__(self, session, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Full agentic — validation de la proposition de l'agent pilote")
+        self.resize(980, 620)
+        v = QVBoxLayout(self)
+        tb = QTextBrowser()
+        tb.setHtml(pilot_summary_html(session))
+        v.addWidget(tb, 3)
+        v.addWidget(QLabel("<b>Essais pilotes (budget réduit, vrais calculs)</b>"))
+        table = _trials_table()
+        fill_trials_table(table, session.trials)
+        v.addWidget(table, 2)
+        row = QHBoxLayout()
+        self.btn_accept = QPushButton("Accepter et lancer (run final à budget complet)")
+        self.btn_accept.setObjectName("primary")
+        self.btn_modify = QPushButton("Modifier (copie dans le formulaire, mode Manuel)")
+        self.btn_refuse = QPushButton("Refuser")
+        for b in (self.btn_accept, self.btn_modify, self.btn_refuse):
+            row.addWidget(b)
+        v.addLayout(row)
+
+
+class PilotPanel(QGroupBox):
+    accepted = pyqtSignal()
+    modify = pyqtSignal()
+    refused = pyqtSignal()
+
+    def __init__(self):
+        super().__init__("Full agentic — journal de l'agent pilote")
+        v = QVBoxLayout(self)
+        self.log = QTextBrowser()
+        self.log.setMinimumHeight(170)
+        v.addWidget(self.log)
+        self.summary = QLabel("L'agent pilote choisit l'algorithme et ses réglages en lançant de vrais essais "
+                              "(budget : 8 appels d'outils, 3 min), puis une validation humaine est demandée.")
+        self.summary.setWordWrap(True)
+        self.summary.setObjectName("info")
+        self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.summary)
+        self.table = _trials_table()
+        self.table.setMaximumHeight(150)
+        self.table.setVisible(False)
+        v.addWidget(self.table)
+        self.btn_validate = QPushButton("Ouvrir la fenêtre de validation")
+        self.btn_validate.setEnabled(False)
+        self.btn_validate.clicked.connect(self.open_dialog)
+        v.addWidget(self.btn_validate)
+        self.session = None
+        self.pending = False
+        self._dlg = None
+
+    def running(self) -> None:
+        self.session, self.pending = None, False
+        self.log.clear()
+        self.table.setVisible(False)
+        self.btn_validate.setEnabled(False)
+        self.summary.setText("Session Full agentic en cours…")
+
+    def add_step(self, s: dict) -> None:
+        self.log.append(pilot_step_html(s))
+        self.summary.setText(f"En cours — {escape(s['text'][:160])}")
+
+    def show_session(self, s) -> None:
+        self.session, self.pending = s, True
+        self.summary.setText(pilot_summary_html(s))
+        fill_trials_table(self.table, s.trials)
+        self.table.setVisible(True)
+        self.btn_validate.setEnabled(True)
+        self.open_dialog()
+
+    def set_pending(self, pending: bool) -> None:
+        self.pending = pending
+        self.btn_validate.setEnabled(pending and self.session is not None)
+        if not pending and self._dlg is not None:
+            self._dlg.close()
+
+    def note(self, html: str) -> None:
+        self.summary.setText(self.summary.text() + "<br>" + html)
+
+    def open_dialog(self) -> None:
+        if self.session is None or not self.pending:
+            return
+        dlg = PilotDialog(self.session, self.window())
+        dlg.btn_accept.clicked.connect(lambda: (dlg.close(), self.accepted.emit()))
+        dlg.btn_modify.clicked.connect(lambda: (dlg.close(), self.modify.emit()))
+        dlg.btn_refuse.clicked.connect(lambda: (dlg.close(), self.refused.emit()))
+        self._dlg = dlg
+        dlg.show()

@@ -17,15 +17,18 @@ from config.settings import CITY, DATA_DIR, INSTANCES, MAPS_DIR, VEHICLE_COLORS
 from core.constraints import validate
 from core.models import CVRPInstance, Solution
 from core.objective_function import evaluate
-from gui.hpo_panels import AgentsPanel, CompareDialog, HPOResultsPanel
+from gui.hpo_panels import AgentsPanel, CompareDialog, HPOResultsPanel, PilotPanel
 from gui.workers import (AgentsWorker, CompareWorker, HPOWorker, InstanceWorker, OptimizeWorker,
-                         RoutesWorker)
+                         PilotWorker, RoutesWorker)
 from hpo.search_space import SPACES
 from optimization.ant_colony import ACOParams
 from optimization.genetic_algorithm import GAParams
 from visualization.folium_map import build_map
 from visualization.map_server import MapServer
 from visualization.plots import CartesianCanvas, PerformanceCanvas
+
+FULL_AGENTIC = "Full agentic"
+AUTO_ALGO = "Auto (agent)"
 
 # (attribut, libellé, min, max, pas/décimales, description) ou (attribut, libellé, [choix], description)
 GA_FIELDS = [
@@ -120,6 +123,7 @@ class OptimizationTab(QWidget):
         self.loading_index: int | None = None   # index en cours de chargement
         self.info_base = "—"
         self.pending_cfg = None                 # proposition IA agentique en attente de validation
+        self.pending_pilot = None               # proposition Full agentic en attente de validation
         self._orphans: list = []                # sessions d'agents abandonnées (encore en cours)
         self.compare_dlg = None
 
@@ -211,7 +215,7 @@ class OptimizationTab(QWidget):
         self.algo_cb.addItems(["AG — Algorithme génétique (giant tour + Split)",
                                "ACO — Colonie de fourmis"])
         self.hpo_cb = QComboBox()
-        self.hpo_cb.addItems(["Manuel", "Optuna", "KerasTuner", "IA agentique"])
+        self.hpo_cb.addItems(["Manuel", "Optuna", "KerasTuner", "IA agentique", FULL_AGENTIC])
         top.addRow("Algorithme", self.algo_cb)
         top.addRow("Mode HPO", self.hpo_cb)
         a.addLayout(top)
@@ -259,6 +263,11 @@ class OptimizationTab(QWidget):
         self.agents.modify.connect(self._agents_modify)
         self.agents.refused.connect(self._agents_refuse)
         v.addWidget(self.agents)
+        self.pilot = PilotPanel()
+        self.pilot.accepted.connect(self._pilot_accept)
+        self.pilot.modify.connect(self._pilot_modify)
+        self.pilot.refused.connect(self._pilot_refuse)
+        v.addWidget(self.pilot)
 
         run = QGroupBox("Exécution")
         r = QVBoxLayout(run)
@@ -325,13 +334,17 @@ class OptimizationTab(QWidget):
         self.btn_gen.setEnabled(not busy)
         self.btn_cmp.setEnabled(not busy)
         self.btn_stop.setEnabled(busy and isinstance(
-            self.worker, (OptimizeWorker, HPOWorker, AgentsWorker, CompareWorker)))
+            self.worker, (OptimizeWorker, HPOWorker, AgentsWorker, CompareWorker, PilotWorker)))
         self.hpo_cb.setEnabled(not busy)
-        self.algo_cb.setEnabled(not busy)
+        self.algo_cb.setEnabled(not busy and self.hpo_cb.currentText() != FULL_AGENTIC)
         if busy:
             self.agents.set_pending(False)
-        elif self.pending_cfg is not None:
-            self.agents.set_pending(True)
+            self.pilot.set_pending(False)
+        else:
+            if self.pending_cfg is not None:
+                self.agents.set_pending(True)
+            if self.pending_pilot is not None:
+                self.pilot.set_pending(True)
 
     def _set_info(self) -> None:
         """Texte de Q1 : fiche de l'instance affichée + avertissement si elle diffère du choix."""
@@ -469,6 +482,9 @@ class OptimizationTab(QWidget):
         if caps is None:
             return
         self.inst.capacities = caps
+        if self.hpo_cb.currentText() == FULL_AGENTIC:
+            self._start_pilot()
+            return
         algo = self._algo()
         try:
             if algo == "AG":
@@ -508,7 +524,20 @@ class OptimizationTab(QWidget):
         self.worker.start()
 
     def stop(self) -> None:
-        if isinstance(self.worker, AgentsWorker):
+        if isinstance(self.worker, PilotWorker):
+            w = self.worker
+            w.stop()                                # les outils refusent, les runs en cours s'arrêtent
+            self._orphans.append(w)
+            w.finished.connect(lambda: w in self._orphans and self._orphans.remove(w))
+            self.worker = None
+            self.pilot.note("<b style='color:#b91c1c'>Session Full agentic arrêtée par l'utilisateur : "
+                            "aucune configuration.</b>")
+            self.progress.setRange(0, 1)
+            self.progress.setValue(0)
+            self.status.setText("Full agentic arrêté : aucune configuration proposée.")
+            self._busy(False)
+            self._sync_selection()
+        elif isinstance(self.worker, AgentsWorker):
             # le SDK ne peut pas être interrompu : la session est abandonnée, l'interface reprend la main
             w = self.worker
             w.stop()
@@ -603,7 +632,7 @@ class OptimizationTab(QWidget):
     def shutdown(self) -> None:
         if self.worker is not None and hasattr(self.worker, "stop"):
             self.worker.stop()
-        if isinstance(self.worker, AgentsWorker):
+        if isinstance(self.worker, (AgentsWorker, PilotWorker)):
             self.worker = None
         if self.worker is not None:
             self.worker.wait(3000)
@@ -616,10 +645,32 @@ class OptimizationTab(QWidget):
     def _algo(self) -> str:
         return "AG" if self.algo_cb.currentIndex() == 0 else "ACO"
 
+    def _set_full_agentic(self, on: bool) -> None:
+        """Full agentic : algorithme « Auto (agent) », paramètres en lecture seule (remplis par l'agent)."""
+        auto = self.algo_cb.count() > 2
+        if on and not auto:
+            self._algo_before_auto = self.algo_cb.currentIndex()
+            self.algo_cb.blockSignals(True)
+            self.algo_cb.addItem(AUTO_ALGO)
+            self.algo_cb.setCurrentIndex(2)
+            self.algo_cb.blockSignals(False)
+        elif not on and auto:
+            self.algo_cb.blockSignals(True)
+            self.algo_cb.removeItem(2)
+            self.algo_cb.setCurrentIndex(getattr(self, "_algo_before_auto", 0))
+            self.algo_cb.blockSignals(False)
+            self.stack.setCurrentIndex(self.algo_cb.currentIndex())
+        self.algo_cb.setEnabled(not on and self.worker is None)
+        for f in (self.ga_form, self.aco_form):
+            f.setEnabled(not on)
+
     def _on_mode(self, *_):
+        full = self.hpo_cb.currentText() == FULL_AGENTIC
+        self._set_full_agentic(full)
+        self.pilot.setVisible(full)
         mode, algo = self.hpo_cb.currentText(), self._algo()
         search = mode in ("Optuna", "KerasTuner")
-        self.hpo_opts.setVisible(mode != "Manuel")
+        self.hpo_opts.setVisible(mode not in ("Manuel", FULL_AGENTIC))
         self.trials_lab.setVisible(search)
         self.n_trials.setVisible(search)
         self.n_trials.setMaximum(100 if mode == "KerasTuner" else 200)
@@ -759,6 +810,74 @@ class OptimizationTab(QWidget):
         self.agents.text.setText(self.agents.text.text() + "<br><b style='color:#b91c1c'>Refusée par "
                                                             "l'utilisateur : aucun run lancé.</b>")
         self.status.setText("Proposition des agents refusée. Formulaire inchangé.")
+
+    # ---------------------------------------------------------------- Full agentic (agent pilote)
+    def _start_pilot(self) -> None:
+        self.pending_pilot = None
+        self.pilot.running()
+        self.progress.setRange(0, 0)
+        self.status.setText("Full agentic — l'agent pilote analyse l'instance et lance ses essais "
+                            "(8 appels d'outils et 3 min maximum)…")
+        self.worker = PilotWorker(self.inst)
+        self.worker.step.connect(self.pilot.add_step)
+        self.worker.done.connect(self._on_pilot_done)
+        self.worker.failed.connect(self._v2_error)
+        self._busy(True)
+        self.worker.start()
+
+    def _on_pilot_done(self, session) -> None:
+        self.worker = None
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1)
+        self.pending_pilot = session
+        # champs (lecture seule) remplis par l'agent
+        self.stack.setCurrentIndex(0 if session.algorithm == "AG" else 1)
+        (self.ga_form if session.algorithm == "AG" else self.aco_form).set_values(session.params)
+        self.pilot_saved = self._save_experiment("full_agentic", {
+            "date": datetime.now().isoformat(timespec="seconds"), "instance": self.inst.name,
+            "session": session.to_dict()})
+        self._busy(False)
+        self.pilot.show_session(session)
+        self.status.setText(f"Full agentic : {session.algorithm} proposé ({session.decided_by}, "
+                            f"{session.tool_calls} appels d'outils, {session.elapsed_s:.0f} s), enregistré "
+                            f"({self.pilot_saved}). Validation humaine : Accepter / Modifier / Refuser.")
+        self._sync_selection()
+
+    def _pilot_accept(self) -> None:
+        s = self.pending_pilot
+        if s is None or self.worker is not None:
+            return
+        if self.inst is None or self.instance_cb.currentIndex() != self.loaded_index:
+            QMessageBox.warning(self, "Instance", "L'instance affichée ne correspond pas à l'instance choisie.")
+            return
+        caps = self._read_capacities()
+        if caps is None:
+            return
+        self.inst.capacities = caps
+        self.pending_pilot = None
+        self.pilot.set_pending(False)
+        form = self.ga_form if s.algorithm == "AG" else self.aco_form
+        params = s.as_params(int(form.values().get("seed", 42)))
+        self.pilot.note("<b style='color:#15803d'>Acceptée par l'utilisateur : run final à budget complet.</b>")
+        self._launch_run(s.algorithm, params)
+
+    def _pilot_modify(self) -> None:
+        s = self.pending_pilot
+        if s is None:
+            return
+        self.pending_pilot = None
+        self.pilot.set_pending(False)
+        self._algo_before_auto = 0 if s.algorithm == "AG" else 1
+        self.hpo_cb.setCurrentText("Manuel")              # quitte Full agentic : formulaire modifiable
+        (self.ga_form if s.algorithm == "AG" else self.aco_form).set_values(s.params)
+        self.status.setText("Configuration de l'agent pilote copiée dans le formulaire (mode Manuel) : "
+                            "modifiez-la puis « Lancer l'optimisation ».")
+
+    def _pilot_refuse(self) -> None:
+        self.pending_pilot = None
+        self.pilot.set_pending(False)
+        self.pilot.note("<b style='color:#b91c1c'>Refusée par l'utilisateur : aucun run lancé.</b>")
+        self.status.setText("Proposition de l'agent pilote refusée.")
 
     # ---------------------------------------------------------------- comparaison AG / ACO
     def compare(self) -> None:

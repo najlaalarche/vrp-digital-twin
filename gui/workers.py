@@ -278,3 +278,40 @@ class LegsWorker(QThread):
                 failed += 1
                 log.warning("Tronçon OSRM %s→%s indisponible : %s", i, j, e)
         self.done.emit(self.twin, out, failed)
+
+
+# ====================================================================== Full agentic
+class PilotWorker(QThread):
+    """Agent pilote (hpo/agents/pilot.py). « Arrêter » : les outils refusent tout nouvel appel, les runs en cours
+    s'interrompent (RunControl) et l'interface reprend la main immédiatement (session abandonnée)."""
+    step = pyqtSignal(dict)
+    done = pyqtSignal(object)              # PilotSession
+    failed = pyqtSignal(str)
+
+    def __init__(self, inst: CVRPInstance):
+        super().__init__()
+        self.inst = inst
+        self.control = RunControl()
+        self.abandoned = False
+
+    def _emit_step(self, s: dict) -> None:
+        if not self.abandoned:
+            self.step.emit(s)
+
+    def run(self) -> None:
+        from hpo.agents.pilot import PilotStopped, run_pilot_session
+        try:
+            s = run_pilot_session(self.inst, self._emit_step, self.control)
+            if not self.abandoned:
+                self.done.emit(s)
+        except PilotStopped:
+            if not self.abandoned:
+                self.failed.emit("Full agentic arrêté par l'utilisateur : aucune configuration.")
+        except Exception as e:  # noqa: BLE001
+            log.error(traceback.format_exc())
+            if not self.abandoned:
+                self.failed.emit(f"Full agentic : {e}")
+
+    def stop(self) -> None:
+        self.abandoned = True
+        self.control.stop()
